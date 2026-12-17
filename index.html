@@ -353,9 +353,12 @@
             "webplayer_archive_size_mb": "{0} MB",
             "webplayer_archive_updated": "Updated {0} · auto-refreshes every 15 s",
             "webplayer_camera_id_missing": "Missing camera ID. Use the URL with <code>?cameraId=&lt;id&gt;</code> from the camera app.",
+            "webplayer_camera_update": "Update the app on the camera phone to watch it.",
             "webplayer_download_failed": "Download failed: {0}",
             "webplayer_download_progress": "Downloading… {0} MB / {1} MB",
             "webplayer_download_starting": "Downloading…",
+            "webplayer_key_invalid": "The security key is no longer valid. Scan the QR code on the camera phone again.",
+            "webplayer_key_missing": "This link is missing its security key. Scan the QR code on the camera phone again, or copy the full link.",
             "webplayer_lang_switch_label": "Language",
             "webplayer_page_title": "Camera Stream — Relay",
             "webplayer_pill_no_camera": "no camera",
@@ -412,9 +415,12 @@
             "webplayer_archive_size_mb": "{0} MB",
             "webplayer_archive_updated": "Actualizat la {0} · se reîmprospătează la fiecare 15 s",
             "webplayer_camera_id_missing": "Lipsește ID-ul camerei. Folosește adresa cu <code>?cameraId=&lt;id&gt;</code> din aplicația camerei.",
+            "webplayer_camera_update": "Actualizează aplicația pe telefonul cameră ca să poți urmări camera.",
             "webplayer_download_failed": "Descărcarea a eșuat: {0}",
             "webplayer_download_progress": "Se descarcă… {0} MB / {1} MB",
             "webplayer_download_starting": "Se descarcă…",
+            "webplayer_key_invalid": "Cheia de securitate nu mai este validă. Scanează din nou codul QR de pe telefonul cameră.",
+            "webplayer_key_missing": "Linkului îi lipsește cheia de securitate. Scanează din nou codul QR de pe telefonul cameră sau copiază linkul complet.",
             "webplayer_lang_switch_label": "Limbă",
             "webplayer_page_title": "Transmisie cameră — releu",
             "webplayer_pill_no_camera": "fără cameră",
@@ -819,7 +825,31 @@
             return '+' + s + 's';
         }
 
+        // Secrets (the viewer key, relay-provided TURN credentials) that must
+        // never reach the console, the on-page log or the downloaded log file.
+        var secretsToScrub = [];
+        function registerSecret(v) {
+            if (typeof v !== 'string' || v.length < 3) return;
+            [v, encodeURIComponent(v)].forEach(function(x) {
+                if (secretsToScrub.indexOf(x) < 0) secretsToScrub.push(x);
+            });
+        }
+        function scrubSecrets(text) {
+            text = String(text);
+            for (var i = 0; i < secretsToScrub.length; i++) {
+                text = text.split(secretsToScrub[i]).join('[redacted]');
+            }
+            return text;
+        }
+        // location.href without the #k= fragment and without the Direct-mode
+        // ?t= token (the same secret).
+        function redactedHref() {
+            var h = location.href.replace(/#.*$/, location.hash ? '#[redacted]' : '');
+            return h.replace(/([?&]t=)[^&#]*/g, '$1[redacted]');
+        }
+
         function logDebug(msg, level) {
+            msg = scrubSecrets(msg);
             var ts = new Date().toLocaleTimeString();
             var prefix = level === 'err' ? 'ERR ' :
                          level === 'warn' ? 'WARN ' :
@@ -847,11 +877,11 @@
                 'Page loaded:  ' + new Date(pageLoadedAt).toISOString(),
                 'Downloaded:   ' + new Date().toISOString(),
                 'User agent:   ' + navigator.userAgent,
-                'URL:          ' + location.href,
+                'URL:          ' + redactedHref(),
                 'Lines:        ' + debugLogLines.length,
                 '==================================='
             ].join('\n');
-            var text = header + '\n' + debugLogLines.join('\n');
+            var text = scrubSecrets(header + '\n' + debugLogLines.join('\n'));
             var blob = new Blob([text], { type: 'text/plain' });
             var url = URL.createObjectURL(blob);
             var a = document.createElement('a');
@@ -975,6 +1005,10 @@
 
         var ws = null;
         var pc = null;
+        // True while the page must not (re)connect: key missing, or the camera
+        // rejected the key. Cleared by the next connect() (Retry / new #k=).
+        var connectBlocked = false;
+        var currentKey = null;
         var assignedPeerId = null;
         var statsTimer = null;
 
@@ -1037,6 +1071,7 @@
         function reasonText(reason) {
             if (reason === 'PC failed') return t('webplayer_reason_pc_failed');
             if (reason === 'PC disconnected') return t('webplayer_reason_pc_disconnected');
+            if (reason === 'Camera update') return t('webplayer_camera_update');
             var m = /^Relay closed \(code=(.*)\)$/.exec(reason);
             if (m) return t('webplayer_reason_relay_closed', m[1]);
             return reason;
@@ -1091,7 +1126,9 @@
                 // may have been exhausted silently), re-establish it now that
                 // the user actually wants to see live video again.
                 var st = pc && pc.connectionState;
-                if (!pc || st === 'failed' || st === 'closed' || st === 'disconnected') {
+                if (connectBlocked) {
+                    logDebug('switchTab(live): connection blocked (key missing/invalid) — not reconnecting');
+                } else if (!pc || st === 'failed' || st === 'closed' || st === 'disconnected') {
                     logDebug('switchTab(live): peer state=' + st + ' — re-establishing connection');
                     connect(0);
                 }
@@ -1331,6 +1368,64 @@
             return div.innerHTML;
         }
 
+        /* AUTH:BEGIN */
+        // Viewer authentication (security-2 plan). K is the camera's access
+        // token from the link fragment; it never leaves this page. Pure
+        // helpers (also unit-tested against docs/security-auth-vectors.json).
+        function utf8Bytes(str) { return new TextEncoder().encode(str); }
+        function bytesToHex(buf) {
+            var u = new Uint8Array(buf), out = '';
+            for (var i = 0; i < u.length; i++) out += (u[i] < 16 ? '0' : '') + u[i].toString(16);
+            return out;
+        }
+        // mac(label, parts...) = hex HMAC-SHA256(key = UTF-8 K,
+        // msg = ["ss2", label, ...parts].join("\n")).
+        function hmacHex(key, label, parts) {
+            var msg = ['ss2', label].concat(parts).join('\n');
+            return crypto.subtle.importKey('raw', utf8Bytes(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+                .then(function(k) { return crypto.subtle.sign('HMAC', k, utf8Bytes(msg)); })
+                .then(bytesToHex);
+        }
+        function sha256Hex(str) {
+            return crypto.subtle.digest('SHA-256', utf8Bytes(str)).then(bytesToHex);
+        }
+        // Constant-time string comparison (length is not secret: fixed 64 hex).
+        function constEq(a, b) {
+            if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+            var d = 0;
+            for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+            return d === 0;
+        }
+        function randomHex(nBytes) {
+            var u = new Uint8Array(nBytes);
+            crypto.getRandomValues(u);
+            return bytesToHex(u);
+        }
+        // `k` from a raw (still percent-encoded) URL fragment such as "#k=...":
+        // first non-empty k, percent-decoded; null if absent or undecodable.
+        // Mirrors ViewerLinkParser.fragmentKey (iOS).
+        function readFragmentKey(hash) {
+            var frag = String(hash || '').replace(/^#/, '');
+            if (!frag) return null;
+            var pairs = frag.split('&');
+            for (var i = 0; i < pairs.length; i++) {
+                var eq = pairs[i].indexOf('=');
+                if (eq < 0) continue;
+                if (pairs[i].slice(0, eq) === 'k' && eq < pairs[i].length - 1) {
+                    try { return decodeURIComponent(pairs[i].slice(eq + 1)); } catch (e) { return null; }
+                }
+            }
+            return null;
+        }
+        /* AUTH:END */
+
+        // A new key pasted into the same tab only fires hashchange (no reload).
+        window.addEventListener('hashchange', function() {
+            if (readFragmentKey(location.hash) === currentKey) return;
+            logDebug('link fragment changed — reconnecting with the new key');
+            connect(0);
+        });
+
         function connect(attempt) {
             currentEpoch++;
             var myEpoch = currentEpoch;
@@ -1368,49 +1463,64 @@
             // doesn't outlive a failed connection.
             try { video.srcObject = null; } catch (_) {}
 
+            connectBlocked = false;
+            var key = readFragmentKey(location.hash);
+            currentKey = key;
+            if (key === null) {
+                logWarn('no security key (#k=) in the link — not connecting');
+                connectBlocked = true;
+                setPill('failed');
+                setStatus(function() { return t('webplayer_key_missing'); });
+                return;
+            }
+            registerSecret(key);
+            if (!(window.crypto && crypto.subtle && crypto.getRandomValues)) {
+                logErr('WebCrypto (crypto.subtle) is unavailable — it needs a secure context (https:// or http://localhost). Not connecting.');
+                connectBlocked = true;
+                setPill('failed');
+                setStatus(function() { return t('webplayer_status_offer_error', 'WebCrypto unavailable (secure context required)'); });
+                return;
+            }
+
             // Watchdog: auto-download log if still not connected after 45s.
             // Suppressed when the live peer isn't visible to the user (Direct
             // Mode + Archive tab) — the archive works over HTTP regardless and
             // an unsolicited log download mid-browse is just noise.
             var watchdogTimer = setTimeout(function() {
+                if (myEpoch !== currentEpoch || connectBlocked) return;
                 if (pillState !== 'connected') {
                     if (!liveConnectivityVisibleToUser()) {
                         logDebug('WATCHDOG: peer not connected after 45s but user is on Archive tab in Direct Mode — archive is HTTP, skipping auto-download');
                         return;
                     }
-                    logErr('WATCHDOG: still not connected after 45s (pill=' + pillState + ', pc=' + pc.connectionState + ', ice=' + pc.iceConnectionState + ', sig=' + pc.signalingState + ')');
+                    logErr('WATCHDOG: still not connected after 45s (pill=' + pillState + ', ' +
+                           (thisPc ? 'pc=' + thisPc.connectionState + ', ice=' + thisPc.iceConnectionState + ', sig=' + thisPc.signalingState : 'pc=none') + ')');
                     autoDownloadLog('connection timeout (45s)');
                 }
             }, 45000);
 
-            // TURN provider: metered.ca (paid, working). Mirrors the app's
-            // Settings → Relay (TURN) switch.
-            var iceServers = [
+            // Fallback when the relay sends no ice_servers: STUN only. TURN
+            // credentials are short-lived and come from the relay after welcome;
+            // none are hardcoded here.
+            var FALLBACK_ICE_SERVERS = [
                 { urls: 'stun:stun.relay.metered.ca:80' },
-                { urls: 'turn:global.relay.metered.ca:80', username: '0210aae87166e20a16a25201', credential: '0fKR0dfpZnnEWhjm' },
-                { urls: 'turn:global.relay.metered.ca:80?transport=tcp', username: '0210aae87166e20a16a25201', credential: '0fKR0dfpZnnEWhjm' },
-                { urls: 'turn:global.relay.metered.ca:443', username: '0210aae87166e20a16a25201', credential: '0fKR0dfpZnnEWhjm' },
-                { urls: 'turns:global.relay.metered.ca:443?transport=tcp', username: '0210aae87166e20a16a25201', credential: '0fKR0dfpZnnEWhjm' },
+                { urls: 'stun:stun.l.google.com:19302' }
             ];
-            // Test toggle: ?forceRelay=1 sets iceTransportPolicy:'relay' so media
-            // is forced through TURN (metered.ca). Use this to exercise the camera's
-            // RelayBandwidthMonitor (relay-byte/cost accounting) on a network that
-            // would otherwise pick a direct/STUN path. NOT the same as ?relay
-            // (which selects cloud-relay signaling mode).
-            var forceRelay = new URLSearchParams(location.search).get('forceRelay');
-            var pcConfig = { iceServers: iceServers };
-            if (forceRelay) {
-                pcConfig.iceTransportPolicy = 'relay';
-                logDebug('forceRelay=1 → iceTransportPolicy=relay (TURN-only)');
-            }
-            logDebug('creating RTCPeerConnection with ' + iceServers.length + ' ICE servers' + (forceRelay ? ' (relay-only)' : ''));
-            pc = new RTCPeerConnection(pcConfig);
-            var thisPc = pc;
-            // Generate the peerId now so we can send local ICE candidates as
-            // soon as they're gathered, instead of waiting for the answer
-            // (which used to drop every early candidate).
-            var localPeerId = 'viewer-' + Math.random().toString(36).slice(2, 10);
+            var thisPc = null;
+            var localPeerId = 'viewer-' + randomHex(4);
+            var vnonce = randomHex(16);
+            var cnonce = null;
             logDebug('local peerId for this attempt: ' + localPeerId);
+            // Handshake state (see security-2 plan): hello -> welcome ->
+            // ice_servers -> signed offer -> signed answer.
+            var welcomed = false, offerStarted = false, offerSent = false, answerAccepted = false, aborted = false;
+            var welcomeTimer = null, iceWaitTimer = null;
+            var pendingLocalCandidates = [];
+            // Remote ICE candidates that arrive before setRemoteDescription(answer)
+            // completes. addIceCandidate() throws ("remote description was null") if
+            // called too early, silently losing the candidate — so we buffer here and
+            // flush once the answer is applied.
+            var pendingRemoteCandidates = [];
 
             // Helper that bails out if a newer connect() has superseded this one.
             function isStale(label) {
@@ -1421,244 +1531,258 @@
                 return false;
             }
 
-            try {
-                pc.addTransceiver('video', { direction: 'recvonly' });
-                logDebug('added recvonly video transceiver');
-            } catch (e) {
-                logErr('addTransceiver failed: ' + e.message);
-            }
-
-            // Create the archive DataChannel before createOffer() so the
-            // m=application section appears in the offer SDP. The camera
-            // receives it via peerConnection(_:didOpen:) on its side.
-            try {
-                var archiveDC = pc.createDataChannel('archive', { ordered: true });
-                ArchiveTransport.setDC(archiveDC);
-                logDebug('created archive DataChannel (will appear in offer SDP)');
-            } catch (e) {
-                logErr('createDataChannel failed: ' + e.message);
-            }
-
-            pc.ontrack = function(evt) {
-                if (isStale('ontrack')) return;
-                logOk('ontrack: kind=' + evt.track.kind + ' id=' + evt.track.id +
-                      ' label=' + evt.track.label + ' streams=' + (evt.streams ? evt.streams.length : 0));
-                evt.track.onmute   = function() {
-                    if (myEpoch !== currentEpoch) return;
-                    logWarn('track muted: ' + evt.track.id);
-                };
-                evt.track.onunmute = function() {
-                    if (myEpoch !== currentEpoch) return;
-                    logOk('track unmuted: ' + evt.track.id);
-                };
-                evt.track.onended  = function() {
-                    logErr('track ended: ' + evt.track.id + (myEpoch !== currentEpoch ? ' (stale epoch)' : ''));
-                };
-                if (evt.track.kind === 'video') {
-                    video.srcObject = evt.streams[0] || new MediaStream([evt.track]);
-                    liveSrcObject = video.srcObject;
-                    i18nRaw(dbg.track, evt.track.id);
-                    setPill('connected');
-                    setStatus(function() { return t('player_status_connected'); });
+            // Created only after welcome (+ ice_servers or the 1.5 s timeout), so
+            // the viewer never builds a peer connection for an unauthenticated camera.
+            function createPeerConnection(iceServers) {
+                // Test toggle: ?forceRelay=1 sets iceTransportPolicy:'relay' so media
+                // is forced through TURN (metered.ca). Use this to exercise the camera's
+                // RelayBandwidthMonitor (relay-byte/cost accounting) on a network that
+                // would otherwise pick a direct/STUN path. NOT the same as ?relay
+                // (which selects cloud-relay signaling mode).
+                var forceRelay = new URLSearchParams(location.search).get('forceRelay');
+                var pcConfig = { iceServers: iceServers };
+                if (forceRelay) {
+                    pcConfig.iceTransportPolicy = 'relay';
+                    logDebug('forceRelay=1 → iceTransportPolicy=relay (TURN-only)');
                 }
-            };
+                logDebug('creating RTCPeerConnection with ' + iceServers.length + ' ICE servers' + (forceRelay ? ' (relay-only)' : ''));
+                pc = new RTCPeerConnection(pcConfig);
+                thisPc = pc;
 
-            pc.onicecandidate = function(evt) {
-                if (isStale('onicecandidate')) return;
-                if (!evt.candidate) {
-                    logDebug('onicecandidate: end-of-candidates marker');
-                    return;
-                }
-                var c = evt.candidate.candidate || '';
-                var typeMatch = c.match(/typ (\S+)/);
-                var typ = typeMatch ? typeMatch[1] : '?';
-                if (!ws || ws.readyState !== WebSocket.OPEN) {
-                    // Buffer candidates until the WS opens, then flush in onopen.
-                    logDebug('local ICE candidate (typ=' + typ + ') buffered until WS opens');
-                    pendingLocalCandidates.push(evt.candidate);
-                    return;
-                }
-                logDebug('local ICE candidate (typ=' + typ + '): ' + c.substring(0, 80) + '...');
                 try {
-                    ws.send(JSON.stringify({
-                        type: 'ice',
-                        peerId: localPeerId,
-                        candidate: evt.candidate.candidate,
-                        sdpMid: evt.candidate.sdpMid,
-                        sdpMLineIndex: evt.candidate.sdpMLineIndex
-                    }));
+                    pc.addTransceiver('video', { direction: 'recvonly' });
+                    logDebug('added recvonly video transceiver');
                 } catch (e) {
-                    logErr('failed to send local ICE: ' + e.message);
+                    logErr('addTransceiver failed: ' + e.message);
                 }
-            };
 
-            var pendingLocalCandidates = [];
-            // Remote ICE candidates that arrive before setRemoteDescription(answer)
-            // completes. addIceCandidate() throws ("remote description was null") if
-            // called too early, silently losing the candidate — so we buffer here and
-            // flush once the answer is applied.
-            var pendingRemoteCandidates = [];
+                // Create the archive DataChannel before createOffer() so the
+                // m=application section appears in the offer SDP. The camera
+                // receives it via peerConnection(_:didOpen:) on its side.
+                try {
+                    var archiveDC = pc.createDataChannel('archive', { ordered: true });
+                    ArchiveTransport.setDC(archiveDC);
+                    logDebug('created archive DataChannel (will appear in offer SDP)');
+                } catch (e) {
+                    logErr('createDataChannel failed: ' + e.message);
+                }
 
-            pc.onicecandidateerror = function(evt) {
-                if (isStale('onicecandidateerror')) return;
-                // STUN/TURN responded with an error or timed out — common but useful signal.
-                logWarn('onicecandidateerror: url=' + (evt.url || '?') +
-                        ' code=' + evt.errorCode +
-                        ' text=' + (evt.errorText || '?') +
-                        ' addr=' + (evt.address || '?') + ':' + (evt.port || '?'));
-            };
-
-            pc.onicegatheringstatechange = function() {
-                if (isStale('iceGatheringState')) return;
-                logDebug('pc.iceGatheringState -> ' + thisPc.iceGatheringState);
-            };
-
-            // Transient `disconnected` is recoverable per WebRTC spec — only reconnect
-            // on `failed`, or after `disconnected` has persisted long enough to be
-            // considered terminal. Reconnecting on `disconnected` causes a tight loop
-            // because brief ICE pair stalls flap the state right after PC reaches
-            // connected, tearing down the room every few seconds.
-            var pcDisconnectTimer = null;
-            var pcDisconnectStartedAt = 0;
-            var DISCONNECT_GRACE_MS = 10000;
-            var pcConnectedAt = 0;
-            pc.onconnectionstatechange = function() {
-                if (isStale('connectionStateChange')) return;
-                var s = thisPc.connectionState;
-                fmtState(dbg.pc, s);
-                if (s === 'connected') {
-                    pcConnectedAt = Date.now();
-                    var dt = pcConnectedAt - connectStartedAt;
-                    logOk('pc.connectionState -> connected (took ' + dt + 'ms from connect start)');
-                    clearTimeout(watchdogTimer);
-                    if (pcDisconnectTimer) {
-                        var recoveredIn = Date.now() - pcDisconnectStartedAt;
-                        logOk('pc recovered from disconnected after ' + recoveredIn + 'ms');
-                        clearTimeout(pcDisconnectTimer);
-                        pcDisconnectTimer = null;
+                pc.ontrack = function(evt) {
+                    if (isStale('ontrack')) return;
+                    logOk('ontrack: kind=' + evt.track.kind + ' id=' + evt.track.id +
+                          ' label=' + evt.track.label + ' streams=' + (evt.streams ? evt.streams.length : 0));
+                    evt.track.onmute   = function() {
+                        if (myEpoch !== currentEpoch) return;
+                        logWarn('track muted: ' + evt.track.id);
+                    };
+                    evt.track.onunmute = function() {
+                        if (myEpoch !== currentEpoch) return;
+                        logOk('track unmuted: ' + evt.track.id);
+                    };
+                    evt.track.onended  = function() {
+                        logErr('track ended: ' + evt.track.id + (myEpoch !== currentEpoch ? ' (stale epoch)' : ''));
+                    };
+                    if (evt.track.kind === 'video') {
+                        video.srcObject = evt.streams[0] || new MediaStream([evt.track]);
+                        liveSrcObject = video.srcObject;
+                        i18nRaw(dbg.track, evt.track.id);
+                        setPill('connected');
+                        setStatus(function() { return t('player_status_connected'); });
                     }
-                    setPill('connected');
-                    setStatus(function() { return t('webplayer_status_connected_short'); });
-                } else if (s === 'disconnected') {
-                    var connectedFor = pcConnectedAt ? (Date.now() - pcConnectedAt) : -1;
-                    logWarn('pc.connectionState -> disconnected (was connected for ' + connectedFor + 'ms; entering ' +
-                            DISCONNECT_GRACE_MS + 'ms grace period)');
-                    setPill('connecting');
-                    setStatus(function() { return t('webplayer_status_unstable'); });
-                    if (!pcDisconnectTimer) {
-                        pcDisconnectStartedAt = Date.now();
-                        pcDisconnectTimer = setTimeout(function() {
+                };
+
+                pc.onicecandidate = function(evt) {
+                    if (isStale('onicecandidate')) return;
+                    if (!evt.candidate) {
+                        logDebug('onicecandidate: end-of-candidates marker');
+                        return;
+                    }
+                    var c = evt.candidate.candidate || '';
+                    var typeMatch = c.match(/typ (\S+)/);
+                    var typ = typeMatch ? typeMatch[1] : '?';
+                    if (!ws || ws.readyState !== WebSocket.OPEN || !offerSent) {
+                        // The camera only accepts ICE for a peer whose (signed) offer
+                        // it accepted: buffer until the offer went out, then flush.
+                        logDebug('local ICE candidate (typ=' + typ + ') buffered until the offer is sent');
+                        pendingLocalCandidates.push(evt.candidate);
+                        return;
+                    }
+                    logDebug('local ICE candidate (typ=' + typ + '): ' + c.substring(0, 80) + '...');
+                    try {
+                        ws.send(JSON.stringify({
+                            type: 'ice',
+                            peerId: localPeerId,
+                            candidate: evt.candidate.candidate,
+                            sdpMid: evt.candidate.sdpMid,
+                            sdpMLineIndex: evt.candidate.sdpMLineIndex
+                        }));
+                    } catch (e) {
+                        logErr('failed to send local ICE: ' + e.message);
+                    }
+                };
+
+
+                pc.onicecandidateerror = function(evt) {
+                    if (isStale('onicecandidateerror')) return;
+                    // STUN/TURN responded with an error or timed out — common but useful signal.
+                    logWarn('onicecandidateerror: url=' + (evt.url || '?') +
+                            ' code=' + evt.errorCode +
+                            ' text=' + (evt.errorText || '?') +
+                            ' addr=' + (evt.address || '?') + ':' + (evt.port || '?'));
+                };
+
+                pc.onicegatheringstatechange = function() {
+                    if (isStale('iceGatheringState')) return;
+                    logDebug('pc.iceGatheringState -> ' + thisPc.iceGatheringState);
+                };
+
+                // Transient `disconnected` is recoverable per WebRTC spec — only reconnect
+                // on `failed`, or after `disconnected` has persisted long enough to be
+                // considered terminal. Reconnecting on `disconnected` causes a tight loop
+                // because brief ICE pair stalls flap the state right after PC reaches
+                // connected, tearing down the room every few seconds.
+                var pcDisconnectTimer = null;
+                var pcDisconnectStartedAt = 0;
+                var DISCONNECT_GRACE_MS = 10000;
+                var pcConnectedAt = 0;
+                pc.onconnectionstatechange = function() {
+                    if (isStale('connectionStateChange')) return;
+                    var s = thisPc.connectionState;
+                    fmtState(dbg.pc, s);
+                    if (s === 'connected') {
+                        pcConnectedAt = Date.now();
+                        var dt = pcConnectedAt - connectStartedAt;
+                        logOk('pc.connectionState -> connected (took ' + dt + 'ms from connect start)');
+                        clearTimeout(watchdogTimer);
+                        if (pcDisconnectTimer) {
+                            var recoveredIn = Date.now() - pcDisconnectStartedAt;
+                            logOk('pc recovered from disconnected after ' + recoveredIn + 'ms');
+                            clearTimeout(pcDisconnectTimer);
                             pcDisconnectTimer = null;
-                            if (myEpoch !== currentEpoch) return;
-                            if (thisPc.connectionState === 'disconnected') {
-                                logErr('PC stayed disconnected for ' + DISCONNECT_GRACE_MS + 'ms — treating as failed');
-                                setPill('failed');
-                                try { thisPc.close(); } catch (_) {}
-                                if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-                                scheduleReconnect('PC disconnected');
-                            } else {
-                                logDebug('grace timer fired but pc state is now ' + thisPc.connectionState + ' — no action');
-                            }
-                        }, DISCONNECT_GRACE_MS);
+                        }
+                        setPill('connected');
+                        setStatus(function() { return t('webplayer_status_connected_short'); });
+                    } else if (s === 'disconnected') {
+                        var connectedFor = pcConnectedAt ? (Date.now() - pcConnectedAt) : -1;
+                        logWarn('pc.connectionState -> disconnected (was connected for ' + connectedFor + 'ms; entering ' +
+                                DISCONNECT_GRACE_MS + 'ms grace period)');
+                        setPill('connecting');
+                        setStatus(function() { return t('webplayer_status_unstable'); });
+                        if (!pcDisconnectTimer) {
+                            pcDisconnectStartedAt = Date.now();
+                            pcDisconnectTimer = setTimeout(function() {
+                                pcDisconnectTimer = null;
+                                if (myEpoch !== currentEpoch) return;
+                                if (thisPc.connectionState === 'disconnected') {
+                                    logErr('PC stayed disconnected for ' + DISCONNECT_GRACE_MS + 'ms — treating as failed');
+                                    setPill('failed');
+                                    try { thisPc.close(); } catch (_) {}
+                                    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                                    scheduleReconnect('PC disconnected');
+                                } else {
+                                    logDebug('grace timer fired but pc state is now ' + thisPc.connectionState + ' — no action');
+                                }
+                            }, DISCONNECT_GRACE_MS);
+                        }
+                    } else if (s === 'failed') {
+                        var failedAfter = pcConnectedAt ? (Date.now() - pcConnectedAt) : -1;
+                        logErr('pc.connectionState -> failed (was connected for ' + failedAfter + 'ms)');
+                        clearTimeout(watchdogTimer);
+                        if (pcDisconnectTimer) { clearTimeout(pcDisconnectTimer); pcDisconnectTimer = null; }
+                        setPill('failed');
+                        try { thisPc.close(); } catch (_) {}
+                        if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                        scheduleReconnect('PC failed');
+                    } else {
+                        logDebug('pc.connectionState -> ' + s);
                     }
-                } else if (s === 'failed') {
-                    var failedAfter = pcConnectedAt ? (Date.now() - pcConnectedAt) : -1;
-                    logErr('pc.connectionState -> failed (was connected for ' + failedAfter + 'ms)');
-                    clearTimeout(watchdogTimer);
-                    if (pcDisconnectTimer) { clearTimeout(pcDisconnectTimer); pcDisconnectTimer = null; }
-                    setPill('failed');
-                    try { thisPc.close(); } catch (_) {}
-                    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-                    scheduleReconnect('PC failed');
-                } else {
-                    logDebug('pc.connectionState -> ' + s);
-                }
-            };
+                };
 
-            pc.oniceconnectionstatechange = function() {
-                if (isStale('iceConnectionState')) return;
-                var s = thisPc.iceConnectionState;
-                if (s === 'connected' || s === 'completed') logOk('pc.iceConnectionState -> ' + s);
-                else if (s === 'failed' || s === 'closed') logErr('pc.iceConnectionState -> ' + s);
-                else if (s === 'disconnected') logWarn('pc.iceConnectionState -> ' + s);
-                else logDebug('pc.iceConnectionState -> ' + s);
-                fmtState(dbg.ice, s);
-            };
+                pc.oniceconnectionstatechange = function() {
+                    if (isStale('iceConnectionState')) return;
+                    var s = thisPc.iceConnectionState;
+                    if (s === 'connected' || s === 'completed') logOk('pc.iceConnectionState -> ' + s);
+                    else if (s === 'failed' || s === 'closed') logErr('pc.iceConnectionState -> ' + s);
+                    else if (s === 'disconnected') logWarn('pc.iceConnectionState -> ' + s);
+                    else logDebug('pc.iceConnectionState -> ' + s);
+                    fmtState(dbg.ice, s);
+                };
 
-            pc.onsignalingstatechange = function() {
-                if (isStale('signalingState')) return;
-                var s = thisPc.signalingState;
-                logDebug('pc.signalingState -> ' + s);
-                fmtState(dbg.sig, s);
-            };
+                pc.onsignalingstatechange = function() {
+                    if (isStale('signalingState')) return;
+                    var s = thisPc.signalingState;
+                    logDebug('pc.signalingState -> ' + s);
+                    fmtState(dbg.sig, s);
+                };
 
-            // Periodic stats polling — also used to surface the selected ICE pair
-            // and dropped packets/keyframes once we're connected.
-            var lastBytes = 0, lastPkts = 0, lastStatsAt = 0, statsTickCount = 0;
-            statsTimer = setInterval(function() {
-                if (myEpoch !== currentEpoch) {
-                    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-                    return;
-                }
-                if (thisPc.connectionState !== 'connected' && thisPc.connectionState !== 'connecting') {
-                    return;
-                }
-                thisPc.getStats().then(function(report) {
-                    var bytes = 0, pkts = 0, lost = 0, frames = 0, keyframes = 0, jitter = -1, fir = 0, pli = 0, nack = 0;
-                    var selectedPair = null, localCand = null, remoteCand = null;
-                    report.forEach(function(r) {
-                        if (r.type === 'inbound-rtp' && r.kind === 'video') {
-                            bytes      += (r.bytesReceived  || 0);
-                            pkts       += (r.packetsReceived || 0);
-                            lost       += (r.packetsLost    || 0);
-                            frames     += (r.framesReceived || 0);
-                            keyframes  += (r.keyFramesDecoded || 0);
-                            fir        += (r.firCount || 0);
-                            pli        += (r.pliCount || 0);
-                            nack       += (r.nackCount || 0);
-                            if (typeof r.jitter === 'number') jitter = r.jitter;
-                        }
-                        if ((r.type === 'candidate-pair' || r.type === 'transport') &&
-                            (r.selected || r.nominated || r.state === 'succeeded') && !selectedPair) {
-                            selectedPair = r;
-                        }
-                    });
-                    if (selectedPair && selectedPair.localCandidateId) {
+                // Periodic stats polling — also used to surface the selected ICE pair
+                // and dropped packets/keyframes once we're connected.
+                var lastBytes = 0, lastPkts = 0, lastStatsAt = 0, statsTickCount = 0;
+                statsTimer = setInterval(function() {
+                    if (myEpoch !== currentEpoch) {
+                        if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                        return;
+                    }
+                    if (thisPc.connectionState !== 'connected' && thisPc.connectionState !== 'connecting') {
+                        return;
+                    }
+                    thisPc.getStats().then(function(report) {
+                        var bytes = 0, pkts = 0, lost = 0, frames = 0, keyframes = 0, jitter = -1, fir = 0, pli = 0, nack = 0;
+                        var selectedPair = null, localCand = null, remoteCand = null;
                         report.forEach(function(r) {
-                            if (r.id === selectedPair.localCandidateId)  localCand = r;
-                            if (r.id === selectedPair.remoteCandidateId) remoteCand = r;
+                            if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                                bytes      += (r.bytesReceived  || 0);
+                                pkts       += (r.packetsReceived || 0);
+                                lost       += (r.packetsLost    || 0);
+                                frames     += (r.framesReceived || 0);
+                                keyframes  += (r.keyFramesDecoded || 0);
+                                fir        += (r.firCount || 0);
+                                pli        += (r.pliCount || 0);
+                                nack       += (r.nackCount || 0);
+                                if (typeof r.jitter === 'number') jitter = r.jitter;
+                            }
+                            if ((r.type === 'candidate-pair' || r.type === 'transport') &&
+                                (r.selected || r.nominated || r.state === 'succeeded') && !selectedPair) {
+                                selectedPair = r;
+                            }
                         });
-                    }
-                    dbg.bytes.textContent = bytes;
-                    dbg.pkts.textContent = pkts;
-                    statsTickCount++;
-                    var sinceLast = lastStatsAt ? (Date.now() - lastStatsAt) : 0;
-                    var bytesDelta = bytes - lastBytes;
-                    var pktsDelta  = pkts  - lastPkts;
-                    lastBytes = bytes; lastPkts = pkts; lastStatsAt = Date.now();
-                    // First, every 5th tick (10s), and any tick where flow stops while connected.
-                    var shouldLog = (statsTickCount === 1) || (statsTickCount % 5 === 0) ||
-                                    (bytesDelta === 0 && thisPc.connectionState === 'connected' && sinceLast > 0);
-                    if (shouldLog) {
-                        var pairStr = '';
-                        if (localCand && remoteCand) {
-                            pairStr = ' pair=' + (localCand.candidateType || '?') + '/' + (remoteCand.candidateType || '?') +
-                                      ' (' + (localCand.protocol || '?') + ')';
+                        if (selectedPair && selectedPair.localCandidateId) {
+                            report.forEach(function(r) {
+                                if (r.id === selectedPair.localCandidateId)  localCand = r;
+                                if (r.id === selectedPair.remoteCandidateId) remoteCand = r;
+                            });
                         }
-                        var line = 'stats #' + statsTickCount + ' Δ' + sinceLast + 'ms ' +
-                                   'bytes=' + bytes + '(+' + bytesDelta + ') ' +
-                                   'pkts=' + pkts + '(+' + pktsDelta + ') ' +
-                                   'lost=' + lost + ' frames=' + frames + ' kf=' + keyframes +
-                                   ' jitter=' + (jitter >= 0 ? jitter.toFixed(3) : '?') +
-                                   ' fir/pli/nack=' + fir + '/' + pli + '/' + nack + pairStr;
-                        if (bytesDelta === 0 && thisPc.connectionState === 'connected' && sinceLast > 0) {
-                            logWarn(line + ' [STALLED: 0 bytes since last sample]');
-                        } else {
-                            logDebug(line);
+                        dbg.bytes.textContent = bytes;
+                        dbg.pkts.textContent = pkts;
+                        statsTickCount++;
+                        var sinceLast = lastStatsAt ? (Date.now() - lastStatsAt) : 0;
+                        var bytesDelta = bytes - lastBytes;
+                        var pktsDelta  = pkts  - lastPkts;
+                        lastBytes = bytes; lastPkts = pkts; lastStatsAt = Date.now();
+                        // First, every 5th tick (10s), and any tick where flow stops while connected.
+                        var shouldLog = (statsTickCount === 1) || (statsTickCount % 5 === 0) ||
+                                        (bytesDelta === 0 && thisPc.connectionState === 'connected' && sinceLast > 0);
+                        if (shouldLog) {
+                            var pairStr = '';
+                            if (localCand && remoteCand) {
+                                pairStr = ' pair=' + (localCand.candidateType || '?') + '/' + (remoteCand.candidateType || '?') +
+                                          ' (' + (localCand.protocol || '?') + ')';
+                            }
+                            var line = 'stats #' + statsTickCount + ' Δ' + sinceLast + 'ms ' +
+                                       'bytes=' + bytes + '(+' + bytesDelta + ') ' +
+                                       'pkts=' + pkts + '(+' + pktsDelta + ') ' +
+                                       'lost=' + lost + ' frames=' + frames + ' kf=' + keyframes +
+                                       ' jitter=' + (jitter >= 0 ? jitter.toFixed(3) : '?') +
+                                       ' fir/pli/nack=' + fir + '/' + pli + '/' + nack + pairStr;
+                            if (bytesDelta === 0 && thisPc.connectionState === 'connected' && sinceLast > 0) {
+                                logWarn(line + ' [STALLED: 0 bytes since last sample]');
+                            } else {
+                                logDebug(line);
+                            }
                         }
-                    }
-                }).catch(function(e) { logErr('getStats failed: ' + e.message); });
-            }, 2000);
+                    }).catch(function(e) { logErr('getStats failed: ' + e.message); });
+                }, 2000);
+            }
 
             // Open WebSocket to relay.
             var socketUrl = relayURL + '/?role=viewer&cameraId=' + encodeURIComponent(cameraId);
@@ -1666,39 +1790,101 @@
             var wsOpenedAt = 0;
             ws = new WebSocket(socketUrl);
 
-            ws.onopen = function() {
-                if (isStale('ws.onopen')) return;
-                wsOpenedAt = Date.now();
-                logOk('WebSocket open (took ' + (wsOpenedAt - connectStartedAt) + 'ms from connect start)');
-                setStatus(function() { return t('webplayer_status_ws_open'); });
+            function clearHandshakeTimers() {
+                if (welcomeTimer) { clearTimeout(welcomeTimer); welcomeTimer = null; }
+                if (iceWaitTimer) { clearTimeout(iceWaitTimer); iceWaitTimer = null; }
+            }
+
+            // The camera rejected our key, or a MAC did not verify: terminal,
+            // no automatic retry, no automatic log download.
+            function authFail(why) {
+                if (aborted) return;
+                aborted = true;
+                connectBlocked = true;
+                clearHandshakeTimers();
+                clearTimeout(watchdogTimer);
+                logErr('authentication failed: ' + why);
+                setPill('failed');
+                setStatus(function() { return t('webplayer_key_invalid'); });
+                retryBtn.style.display = 'none';
+                if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                if (ws) { try { ws.close(); } catch (_) {} }
+                if (thisPc) { try { thisPc.close(); } catch (_) {} }
+            }
+
+            function sendJson(obj) {
+                ws.send(JSON.stringify(obj));
+            }
+
+            // Step 2: hello.
+            function sendHello() {
+                hmacHex(key, 'hello', [cameraId, localPeerId, vnonce]).then(function(mac) {
+                    if (myEpoch !== currentEpoch || aborted) return;
+                    sendJson({ type: 'hello', v: 2, peerId: localPeerId, nonce: vnonce, mac: mac });
+                    logDebug('hello sent, waiting for welcome (6s)');
+                    welcomeTimer = setTimeout(function() {
+                        welcomeTimer = null;
+                        if (myEpoch !== currentEpoch || aborted || welcomed) return;
+                        // Old recorder (no auth support) or camera offline.
+                        logWarn('no welcome within 6s of hello — camera app is probably too old');
+                        clearTimeout(watchdogTimer);
+                        scheduleReconnect('Camera update');
+                    }, 6000);
+                }).catch(function(e) {
+                    if (myEpoch !== currentEpoch || aborted) return;
+                    logErr('hello failed: ' + e.message);
+                    scheduleReconnect('Relay closed (code=hello failed)');
+                });
+            }
+
+            // Step 5: create the peer connection and send the signed offer.
+            function startOffer(iceServers) {
+                if (myEpoch !== currentEpoch || aborted || offerStarted) return;
+                offerStarted = true;
+                clearHandshakeTimers();
                 var offerStartedAt = Date.now();
-                thisPc.createOffer()
+                try {
+                    createPeerConnection(iceServers);
+                } catch (e) {
+                    logErr('createPeerConnection failed: ' + e.message);
+                    setPill('failed');
+                    var pcErr = e.message;
+                    setStatus(function() { return t('webplayer_status_offer_error', pcErr); });
+                    return;
+                }
+                var offerPc = thisPc;
+                offerPc.createOffer()
                     .then(function(offer) {
-                        if (myEpoch !== currentEpoch) throw new Error('stale epoch');
+                        if (myEpoch !== currentEpoch || aborted) throw new Error('stale epoch');
                         logDebug('offer created (took ' + (Date.now() - offerStartedAt) + 'ms), sdp.length=' + offer.sdp.length);
-                        return thisPc.setLocalDescription(offer);
+                        return offerPc.setLocalDescription(offer);
                     })
                     .then(function() {
-                        if (myEpoch !== currentEpoch) return;
-                        logDebug('setLocalDescription done, sending offer with peerId=' + localPeerId);
-                        ws.send(JSON.stringify({
-                            type: 'offer',
-                            peerId: localPeerId,
-                            sdp: thisPc.localDescription.sdp
-                        }));
+                        if (myEpoch !== currentEpoch || aborted) throw new Error('stale epoch');
+                        var sdp = offerPc.localDescription.sdp;
+                        return sha256Hex(sdp).then(function(h) {
+                            return hmacHex(key, 'offer', [cameraId, localPeerId, vnonce, cnonce, h]);
+                        }).then(function(mac) {
+                            if (myEpoch !== currentEpoch || aborted) throw new Error('stale epoch');
+                            logDebug('setLocalDescription done, sending signed offer with peerId=' + localPeerId);
+                            sendJson({ type: 'offer', v: 2, peerId: localPeerId, sdp: sdp, mac: mac });
+                            offerSent = true;
+                        });
+                    })
+                    .then(function() {
                         setStatus(function() { return t('webplayer_status_offer_sent'); });
-                        // Flush any local ICE candidates that were gathered before the WS opened.
+                        // Flush any local ICE candidates that were gathered before the offer went out.
                         if (pendingLocalCandidates.length > 0) {
                             logDebug('flushing ' + pendingLocalCandidates.length + ' buffered local ICE candidate(s)');
                             pendingLocalCandidates.forEach(function(cand) {
                                 try {
-                                    ws.send(JSON.stringify({
+                                    sendJson({
                                         type: 'ice',
                                         peerId: localPeerId,
                                         candidate: cand.candidate,
                                         sdpMid: cand.sdpMid,
                                         sdpMLineIndex: cand.sdpMLineIndex
-                                    }));
+                                    });
                                 } catch (e) {
                                     logErr('failed to flush buffered local ICE: ' + e.message);
                                 }
@@ -1713,61 +1899,84 @@
                         var offerErr = e.message;
                         setStatus(function() { return t('webplayer_status_offer_error', offerErr); });
                     });
+            }
+
+            // ice_servers from the relay: keep only well-formed stun/turn entries.
+            // Credentials are registered as secrets and never logged.
+            function sanitizeIceServers(list) {
+                var out = [], withCreds = 0;
+                if (!Array.isArray(list)) return { servers: out, withCreds: 0 };
+                list.forEach(function(e) {
+                    if (!e || typeof e !== 'object') return;
+                    var urls = typeof e.urls === 'string' ? [e.urls] : (Array.isArray(e.urls) ? e.urls : []);
+                    urls = urls.filter(function(u) { return typeof u === 'string' && /^(stun|stuns|turn|turns):/i.test(u); });
+                    if (!urls.length) return;
+                    var item = { urls: urls.length === 1 ? urls[0] : urls };
+                    if (typeof e.username === 'string' && typeof e.credential === 'string') {
+                        item.username = e.username;
+                        item.credential = e.credential;
+                        registerSecret(e.username);
+                        registerSecret(e.credential);
+                        withCreds++;
+                    }
+                    out.push(item);
+                });
+                return { servers: out, withCreds: withCreds };
+            }
+
+            ws.onopen = function() {
+                if (isStale('ws.onopen')) return;
+                wsOpenedAt = Date.now();
+                logOk('WebSocket open (took ' + (wsOpenedAt - connectStartedAt) + 'ms from connect start)');
+                setStatus(function() { return t('webplayer_status_ws_open'); });
+                sendHello();
             };
 
+            // Messages are handled strictly in arrival order (welcome is verified
+            // asynchronously and the relay sends ice_servers right behind it).
+            var msgChain = Promise.resolve();
             ws.onmessage = function(evt) {
                 if (isStale('ws.onmessage')) return;
                 var msg;
                 try {
                     msg = JSON.parse(evt.data);
                 } catch (e) {
-                    logErr('ws message: invalid JSON (' + e.message + '): ' + String(evt.data).slice(0, 200));
+                    logErr('ws message: invalid JSON (' + e.message + '), length=' + String(evt.data).length);
                     return;
                 }
+                if (!msg || typeof msg !== 'object') return;
+                msgChain = msgChain.then(function() {
+                    if (myEpoch !== currentEpoch || aborted) return;
+                    return handleMessage(msg);
+                }).catch(function(e) {
+                    logErr('ws message handler failed: ' + (e && e.message));
+                });
+            };
 
-                if (msg.type === 'answer' && msg.sdp) {
-                    // The relay broadcasts every camera message to ALL viewers,
-                    // so we receive answers meant for other viewers too. Ignore
-                    // any answer not addressed to our own peerId — adopting a
-                    // foreign peerId would make us report viewer_active for it
-                    // (muting that peer on the camera) and apply the wrong SDP.
-                    if (msg.peerId && msg.peerId !== localPeerId) {
-                        logDebug('ignoring answer for peer ' + msg.peerId + ' (not us: ' + localPeerId + ')');
-                        return;
-                    }
-                    assignedPeerId = msg.peerId;
-                    logOk('answer received from ' + msg.peerId + ', SDP len=' + msg.sdp.length);
-                    // Now that the camera has confirmed our peerId, report our
-                    // current attention state (covers a tab that was hidden
-                    // during the offer/answer round-trip). No-op if nothing
-                    // was buffered.
-                    if (pendingAttention !== null) {
-                        sendAttention(pendingAttention);
-                        pendingAttention = null;
-                    } else {
-                        sendAttention(attentionActive);
-                    }
-                    thisPc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
-                        .then(function() {
-                            if (myEpoch !== currentEpoch) return;
-                            logOk('setRemoteDescription done — ICE will start');
-                            setStatus(function() { return t('webplayer_status_answer_received'); });
-                            // Flush remote candidates that arrived before the answer.
-                            var queued = pendingRemoteCandidates.splice(0);
-                            if (queued.length) logDebug('flushing ' + queued.length + ' queued remote ICE candidate(s)');
-                            queued.forEach(function(c) {
-                                thisPc.addIceCandidate(c).catch(function(e) {
-                                    logWarn('addIceCandidate (flushed) failed: ' + e.message);
-                                });
-                            });
-                        })
-                        .catch(function(e) {
-                            logErr('setRemoteDescription failed: ' + e.message);
-                        });
+            function handleMessage(msg) {
+                // Camera broadcasts (telemetry etc.) are ignored until welcomed.
+                if (!welcomed) {
+                    if (msg.type === 'welcome') return handleWelcome(msg);
+                    if (msg.type === 'auth_error') return handleAuthError(msg);
+                    logDebug('ignoring ' + msg.type + ' before welcome');
+                    return;
+                }
+                if (msg.type === 'welcome') {
+                    logDebug('ignoring duplicate welcome');
+                } else if (msg.type === 'auth_error') {
+                    handleAuthError(msg);
+                } else if (msg.type === 'ice_servers') {
+                    handleIceServers(msg);
+                } else if (msg.type === 'answer') {
+                    return handleAnswer(msg);
                 } else if (msg.type === 'ice' && msg.candidate) {
                     // Same relay broadcast: ignore ICE candidates the camera
                     // generated for other viewers' peer connections.
                     if (msg.peerId && msg.peerId !== localPeerId) {
+                        return;
+                    }
+                    if (!thisPc || !offerSent) {
+                        logDebug('ignoring remote ICE candidate before our offer was sent');
                         return;
                     }
                     var typeMatch = String(msg.candidate).match(/typ (\S+)/);
@@ -1796,7 +2005,110 @@
                 } else {
                     logWarn('ws message: unknown type=' + msg.type + ' keys=' + Object.keys(msg).join(','));
                 }
-            };
+            }
+
+            function handleAuthError(msg) {
+                if (msg.peerId !== localPeerId) { logDebug('ignoring auth_error for another peer'); return; }
+                if (answerAccepted) {
+                    // Session already authenticated end to end; a late rejection of
+                    // a side message must not tear down a verified connection.
+                    logWarn('auth_error after a verified answer ignored (reason=' + msg.reason + ')');
+                    return;
+                }
+                if (msg.reason === 'bad_key' || msg.reason === 'auth_required') {
+                    authFail('camera replied auth_error reason=' + msg.reason);
+                } else {
+                    logWarn('auth_error with unknown reason=' + String(msg.reason).slice(0, 40) + ' ignored');
+                }
+            }
+
+            // Step 5 (viewer): verify welcome.mac, then wait up to 1.5 s for ice_servers.
+            function handleWelcome(msg) {
+                if (msg.peerId !== localPeerId) { logDebug('ignoring welcome for another peer'); return; }
+                if (msg.v !== 2 || typeof msg.nonce !== 'string' || !msg.nonce || msg.nonce.length > 128 || typeof msg.mac !== 'string') {
+                    authFail('malformed welcome');
+                    return;
+                }
+                return hmacHex(key, 'welcome', [cameraId, localPeerId, vnonce, msg.nonce]).then(function(expected) {
+                    if (myEpoch !== currentEpoch || aborted) return;
+                    if (!constEq(expected, msg.mac)) { authFail('welcome MAC mismatch'); return; }
+                    welcomed = true;
+                    cnonce = msg.nonce;
+                    if (welcomeTimer) { clearTimeout(welcomeTimer); welcomeTimer = null; }
+                    logOk('welcome verified; waiting up to 1.5s for ice_servers');
+                    iceWaitTimer = setTimeout(function() {
+                        iceWaitTimer = null;
+                        if (myEpoch !== currentEpoch || aborted || offerStarted) return;
+                        logDebug('no ice_servers within 1.5s — using STUN only');
+                        startOffer(FALLBACK_ICE_SERVERS);
+                    }, 1500);
+                });
+            }
+
+            function handleIceServers(msg) {
+                if (msg.peerId !== localPeerId || offerStarted) { logDebug('ignoring ice_servers (not for us or too late)'); return; }
+                var r = sanitizeIceServers(msg.iceServers);
+                if (!r.servers.length) {
+                    logWarn('ice_servers had no usable entries — using STUN only');
+                    startOffer(FALLBACK_ICE_SERVERS);
+                    return;
+                }
+                logOk('ice_servers received: ' + r.servers.length + ' entries, ' + r.withCreds + ' with credentials');
+                startOffer(r.servers);
+            }
+
+            // Step 7: verify answer.mac BEFORE setRemoteDescription.
+            function handleAnswer(msg) {
+                // The relay can deliver answers meant for other viewers too.
+                // Ignore any answer not addressed to our own peerId — adopting a
+                // foreign peerId would make us report viewer_active for it
+                // (muting that peer on the camera) and apply the wrong SDP.
+                if (msg.peerId !== localPeerId) {
+                    logDebug('ignoring answer for peer ' + msg.peerId + ' (not us: ' + localPeerId + ')');
+                    return;
+                }
+                if (!offerSent || answerAccepted) { logDebug('ignoring unexpected answer (offerSent=' + offerSent + ', accepted=' + answerAccepted + ')'); return; }
+                if (typeof msg.sdp !== 'string' || !msg.sdp || msg.v !== 2 || typeof msg.mac !== 'string') {
+                    authFail('answer missing sdp/v/mac');
+                    return;
+                }
+                return sha256Hex(msg.sdp).then(function(h) {
+                    return hmacHex(key, 'answer', [cameraId, localPeerId, vnonce, cnonce, h]);
+                }).then(function(expected) {
+                    if (myEpoch !== currentEpoch || aborted) return;
+                    if (!constEq(expected, msg.mac)) { authFail('answer MAC mismatch'); return; }
+                    answerAccepted = true;
+                    assignedPeerId = msg.peerId;
+                    logOk('answer verified from ' + msg.peerId + ', SDP len=' + msg.sdp.length);
+                    // Now that the camera has confirmed our peerId, report our
+                    // current attention state (covers a tab that was hidden
+                    // during the offer/answer round-trip). No-op if nothing
+                    // was buffered.
+                    if (pendingAttention !== null) {
+                        sendAttention(pendingAttention);
+                        pendingAttention = null;
+                    } else {
+                        sendAttention(attentionActive);
+                    }
+                    return thisPc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+                        .then(function() {
+                            if (myEpoch !== currentEpoch) return;
+                            logOk('setRemoteDescription done — ICE will start');
+                            setStatus(function() { return t('webplayer_status_answer_received'); });
+                            // Flush remote candidates that arrived before the answer.
+                            var queued = pendingRemoteCandidates.splice(0);
+                            if (queued.length) logDebug('flushing ' + queued.length + ' queued remote ICE candidate(s)');
+                            queued.forEach(function(c) {
+                                thisPc.addIceCandidate(c).catch(function(e) {
+                                    logWarn('addIceCandidate (flushed) failed: ' + e.message);
+                                });
+                            });
+                        })
+                        .catch(function(e) {
+                            logErr('setRemoteDescription failed: ' + e.message);
+                        });
+                });
+            }
 
             var reconnectTimer = null;
 
@@ -1812,6 +2124,7 @@
                     setStatus(function() { return reasonText(reason) + '. ' + t('player_status_reconnecting', delay / 1000); });
                     setPill('connecting');
                     reconnectTimer = setTimeout(function() {
+                        if (myEpoch !== currentEpoch) return; // superseded (Retry / new #k=)
                         logDebug('reconnect timer fired — calling connect(' + (attempt + 1) + ')');
                         connect(attempt + 1);
                     }, delay);
@@ -1822,6 +2135,14 @@
                     // log. Leave a Retry affordance so switching back to Live
                     // (or tapping Retry) can re-establish the peer on demand.
                     logWarn('scheduleReconnect: max retries exhausted but live peer not visible to user (Direct Mode + Archive) — keeping archive usable, reason="' + reason + '"');
+                    retryBtn.style.display = 'inline-block';
+                } else if (reason === 'Camera update') {
+                    // Not a fault to report: the recorder simply predates the
+                    // authenticated handshake. Keep the message, offer Retry,
+                    // no automatic log download.
+                    logWarn('scheduleReconnect: max retries exhausted, camera app too old');
+                    setPill('failed');
+                    setStatus(function() { return t('webplayer_camera_update'); });
                     retryBtn.style.display = 'inline-block';
                 } else {
                     logErr('scheduleReconnect: max retries (' + MAX_RETRIES + ') exhausted, reason="' + reason + '"');
@@ -1835,22 +2156,25 @@
             ws.onerror = function(e) {
                 if (isStale('ws.onerror')) return;
                 logErr('WebSocket error event (readyState=' + (ws && ws.readyState) +
-                       ', pc=' + thisPc.connectionState + ', sig=' + thisPc.signalingState + ')');
+                       ', pc=' + (thisPc ? thisPc.connectionState : 'none') + ', sig=' + (thisPc ? thisPc.signalingState : 'none') + ')');
                 // The error event itself carries no detail in browsers; the
                 // close event that follows has the actual code/reason.
             };
 
             ws.onclose = function(e) {
                 if (isStale('ws.onclose')) return;
+                clearHandshakeTimers();
+                if (aborted) return; // authFail() closed the socket on purpose
+                var pcState = thisPc ? thisPc.connectionState : 'none';
                 var openFor = wsOpenedAt ? (Date.now() - wsOpenedAt) : -1;
                 var fields = 'code=' + (e && e.code) +
                              ' reason="' + ((e && e.reason) || '') + '"' +
                              ' clean=' + (e && e.wasClean) +
                              ' openFor=' + openFor + 'ms' +
-                             ' pc=' + thisPc.connectionState +
-                             ' ice=' + thisPc.iceConnectionState +
-                             ' sig=' + thisPc.signalingState;
-                if (thisPc.connectionState === 'connected') {
+                             ' pc=' + pcState +
+                             ' ice=' + (thisPc ? thisPc.iceConnectionState : 'none') +
+                             ' sig=' + (thisPc ? thisPc.signalingState : 'none');
+                if (pcState === 'connected') {
                     logWarn('WebSocket closed but PC still connected — keeping PC alive (' + fields + ')');
                 } else {
                     logErr('WebSocket closed before/without PC connect (' + fields + ')');
@@ -1861,7 +2185,7 @@
                 // any future reconnect. Tearing down on every WS close created a
                 // ~2-second reset loop because the camera periodically reconnects
                 // its own WS (which closes ours via the relay's room cleanup).
-                if (thisPc.connectionState === 'connected') {
+                if (pcState === 'connected') {
                     return;
                 }
                 if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
